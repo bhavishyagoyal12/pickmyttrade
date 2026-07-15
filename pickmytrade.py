@@ -89,6 +89,7 @@ __all__ = [
     "PickMyTradeAuthError",
     "PickMyTradeRequestError",
     "PickMyTradeRateLimitError",
+    "PickMyTradeValidationError",
     "AdvancedTPSL",
     "MultiAccountEntry",
     "TradePayload",
@@ -104,6 +105,8 @@ __all__ = [
     "TRADOVATE_ENDPOINT_LATEST",
     "MULTIBROKER_ENDPOINT",
     "MULTIBROKER_ENDPOINT_LATEST",
+    "TRADOVATE_SPREAD_ENDPOINT",
+    "MULTIBROKER_SPREAD_ENDPOINT",
     "LEGACY_ENDPOINT",
     # Broker capability lookup helpers (mirrors pickmytrade_validation)
     "BROKER_CAPABILITIES",
@@ -135,6 +138,9 @@ TRADOVATE_ENDPOINT = "https://api.pickmytrade.trade/v2/add-trade-data"
 TRADOVATE_ENDPOINT_LATEST = "https://api.pickmytrade.trade/v2/add-trade-data-latest"
 MULTIBROKER_ENDPOINT = "https://api.pickmytrade.io/v2/add-trade-data"
 MULTIBROKER_ENDPOINT_LATEST = "https://api.pickmytrade.io/v2/add-trade-data-latest"
+
+TRADOVATE_SPREAD_ENDPOINT = "https://api.pickmytrade.trade/v3/add-option-spread"
+MULTIBROKER_SPREAD_ENDPOINT = "https://api.pickmytrade.io/v3/add-option-spread"
 
 # Default endpoint used when the caller does not specify one. Tradovate's
 # v2-latest URL is the recommended starting point per the docs; users on
@@ -457,6 +463,10 @@ class PickMyTradeRateLimitError(PickMyTradeError):
     def __init__(self, message: str, *, retry_after: float = 0.0) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class PickMyTradeValidationError(PickMyTradeError):
+    """Raised when client-side payload validation fails."""
 
 
 # ---------------------------------------------------------------------------
@@ -913,6 +923,7 @@ class PickMyTradeClient:
         rate_limit_max: int = DEFAULT_RATE_LIMIT_MAX,
         rate_limit_window: float = DEFAULT_RATE_LIMIT_WINDOW,
         rate_limit_action: str = "sleep",
+        validate_payload: bool = False,
     ) -> None:
         token = token or os.getenv("PICKMYTRADE_TOKEN")
         self.token = _validate_token(token)
@@ -922,6 +933,7 @@ class PickMyTradeClient:
         self.session = session
         self.timeout = timeout
         self.default_payload: Dict[str, Any] = dict(default_payload or {})
+        self.validate_payload = validate_payload
         self._limiter = _RateLimiter(
             max_requests=rate_limit_max,
             window=rate_limit_window,
@@ -932,6 +944,7 @@ class PickMyTradeClient:
     def buy(self, symbol: str, quantity: Union[int, float, str], price: Union[float, str] = 0,
             **kwargs: Any) -> Any:
         """Submit a buy order. See :meth:`send` for all keyword arguments."""
+        # todo here validation...
         return self.send(symbol=symbol, action=OrderAction.BUY,
                          quantity=quantity, price=price, **kwargs)
 
@@ -1058,6 +1071,10 @@ class PickMyTradeClient:
                 "that symbol.", symbol,
             )
 
+        # Check if validation is requested/enabled
+        if self.validate_payload:
+            self.validate(merged)
+
         # Broker capability checks - warn (don't block) when the user
         # sets a feature their broker doesn't support per the upstream
         # pickmytrade_validation matrix.
@@ -1068,6 +1085,102 @@ class PickMyTradeClient:
         logger.debug("PickMyTrade POST %s: %s", self.endpoint,
                      _json.dumps({**merged, "token": "***"}))
         return _post_json(self.endpoint, merged,
+                          session=self.session, timeout=self.timeout)
+
+    def validate(
+        self,
+        payload: Union[TradePayload, Dict[str, Any]],
+        *,
+        raw_payload: Optional[str] = None,
+        allow_placeholders: bool = True,
+    ) -> Dict[str, Any]:
+        """Validate a trade payload using the pickmytrade_validation package.
+
+        Returns a dictionary containing validation status, details, and warnings.
+        Raises PickMyTradeValidationError if validation fails.
+        """
+        if isinstance(payload, TradePayload):
+            d = payload.to_dict()
+        else:
+            d = dict(payload)
+
+        # Ensure required validator fields like platform/token are populated if missing.
+        if "platform" not in d and self.broker:
+            d["platform"] = self.broker.value
+        if "token" not in d and self.token:
+            d["token"] = self.token
+        if "account_id" not in d and self.account_id:
+            d["account_id"] = self.account_id
+
+        try:
+            from pickmytrade_validation import validate_and_describe_alert_json
+        except ImportError as exc:
+            raise ImportError(
+                "The 'pickmytrade_validation' package must be installed to use "
+                "client-side validation helper methods."
+            ) from exc
+
+        res = validate_and_describe_alert_json(
+            d, raw_payload=raw_payload, allow_placeholders=allow_placeholders
+        )
+        if res.get("error"):
+            missing = res.get("missing_fields", [])
+            invalid = res.get("invalid_fields", [])
+            details = []
+            if missing:
+                details.append(f"missing: {', '.join(missing)}")
+            if invalid:
+                details.append(f"invalid: {'; '.join(invalid)}")
+            err_msg = f"Payload validation failed: {'; '.join(details)}."
+            if "description" in res:
+                err_msg += f" Details: {res['description']}"
+            raise PickMyTradeValidationError(err_msg)
+        return res
+
+    def send_option_spread(
+        self,
+        payload: Dict[str, Any],
+        *,
+        validate: bool = True,
+    ) -> Any:
+        """Submit an option spread order to the PickMyTrade v3 API endpoint.
+
+        Parameters
+        ----------
+        payload:
+            Dictionary representing the option spread JSON payload. Must match the
+            expected schema for /v3/add-option-spread.
+        validate:
+            If True, performs client-side validation using spread_validator.
+        """
+        d = dict(payload)
+        # Populate broker/token if missing
+        if "broker" not in d and self.broker:
+            d["broker"] = self.broker.value
+        if "token" not in d and self.token:
+            d["token"] = self.token
+
+        if validate:
+            try:
+                from pickmytrade_validation.spread_validator import validate_spread_payload
+                validate_spread_payload(d)
+            except ImportError:
+                logger.warning(
+                    "pickmytrade_validation package not found. Skipping client-side option spread validation."
+                )
+            except Exception as exc:
+                raise PickMyTradeValidationError(f"Option spread validation failed: {exc}") from exc
+
+        # Determine option spread endpoint
+        if self.broker is Broker.TRADOVATE:
+            endpoint = "https://api.pickmytrade.trade/v3/add-option-spread"
+        else:
+            endpoint = "https://api.pickmytrade.io/v3/add-option-spread"
+
+        self._limiter.acquire()
+        logger.debug("PickMyTrade POST %s: %s", endpoint,
+                     _json.dumps({**d, "token": "***"}))
+        return _post_json(endpoint, d,
                           session=self.session, timeout=self.timeout)
 
 
