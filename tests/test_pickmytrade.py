@@ -26,6 +26,9 @@ from pickmytrade import (
     PickMyTradeClient,
     PickMyTradeRateLimitError,
     PickMyTradeRequestError,
+    PickMyTradeValidationError,
+    TRADOVATE_SPREAD_ENDPOINT,
+    MULTIBROKER_SPREAD_ENDPOINT,
     TradePayload,
     buy,
     close,
@@ -589,3 +592,118 @@ def test_http_429_raises_rate_limit_error(monkeypatch) -> None:
                                              json_body={"message": "slow down"}))
     with pytest.raises(PickMyTradeRateLimitError):
         c.buy(symbol="NQ", quantity=1, price=20000)
+
+
+# ---------------------------------------------------------------------------
+# Client-side Validation and Option Spread Tests
+# ---------------------------------------------------------------------------
+def test_client_validate_success(monkeypatch) -> None:
+    monkeypatch.setenv("PICKMYTRADE_TOKEN", "tok-1")
+    c = PickMyTradeClient(broker=Broker.TRADOVATE, account_id="ACC1")
+    
+    payload = {
+        "symbol": "NQ",
+        "data": "buy",
+        "quantity": 1,
+        "order_type": "MKT"
+    }
+    
+    res = c.validate(payload)
+    assert res["error"] is False
+    assert "description" in res
+
+
+def test_client_validate_failure(monkeypatch) -> None:
+    monkeypatch.setenv("PICKMYTRADE_TOKEN", "tok-1")
+    c = PickMyTradeClient(broker=Broker.TRADOVATE)
+    
+    # Missing symbol and data
+    payload = {
+        "quantity": 1,
+        "order_type": "MKT"
+    }
+    
+    with pytest.raises(PickMyTradeValidationError) as excinfo:
+        c.validate(payload)
+    assert "Payload validation failed" in str(excinfo.value)
+
+
+def test_client_send_validation_trigger(monkeypatch) -> None:
+    monkeypatch.setenv("PICKMYTRADE_TOKEN", "tok-1")
+    # Initialize with validation enabled
+    c = PickMyTradeClient(broker=Broker.TRADOVATE, validate_payload=True)
+    _capture_post(monkeypatch, _FakeResponse(json_body={"status": "ok"}))
+    
+    # Valid order should pass
+    c.buy(symbol="NQ", quantity=1)
+    
+    # Invalid order (e.g. quantity check done inside validate package)
+    # The validate package requires a positive integer for quantity.
+    # We pass a dictionary to validate and verify it raises.
+    # Note: send/buy checks local validation first, but let's test send bypassing local qty check
+    # by passing invalid fields directly via kwargs.
+    with pytest.raises(PickMyTradeValidationError):
+        c.send(symbol="NQ", action="buy", quantity=1, risk_percentage=150) # risk % out of range
+
+
+def test_send_option_spread_success(monkeypatch) -> None:
+    monkeypatch.setenv("PICKMYTRADE_TOKEN", "tok-1")
+    c = PickMyTradeClient(broker=Broker.INTERACTIVE_BROKERS)
+    captured = _capture_post(monkeypatch, _FakeResponse(json_body={"status": "ok"}))
+    
+    # Build a valid vertical option spread payload for IB (which supports spreads)
+    payload = {
+        "strategy": "vertical",
+        "underlying": "AAPL",
+        "side": "buy",
+        "legs_mode": "explicit",
+        "quantity": 1,
+        "expiration": {
+            "mode": "dte",
+            "dte": 30
+        },
+        "legs": [
+            {"side": "buy", "right": "call", "strike": 180, "ratio": 1},
+            {"side": "sell", "right": "call", "strike": 185, "ratio": 1}
+        ],
+        "pricing": {
+            "mode": "mid"
+        },
+        "manage": "preset_name"
+    }
+    
+    res = c.send_option_spread(payload, validate=True)
+    assert res == {"status": "ok"}
+    assert captured[0]["url"] == MULTIBROKER_SPREAD_ENDPOINT
+    assert captured[0]["json"]["broker"] == "interactive_brokers"
+    assert captured[0]["json"]["token"] == "tok-1"
+
+
+def test_send_option_spread_validation_error(monkeypatch) -> None:
+    monkeypatch.setenv("PICKMYTRADE_TOKEN", "tok-1")
+    c = PickMyTradeClient(broker=Broker.TRADOVATE) # Tradovate does not support spreads
+    
+    payload = {
+        "strategy": "vertical",
+        "underlying": "AAPL",
+        "side": "buy",
+        "legs_mode": "explicit",
+        "quantity": 1,
+        "expiration": {
+            "mode": "dte",
+            "dte": 30
+        },
+        "legs": [
+            {"side": "buy", "right": "call", "strike": 180, "ratio": 1},
+            {"side": "sell", "right": "call", "strike": 185, "ratio": 1}
+        ],
+        "pricing": {
+            "mode": "mid"
+        },
+        "manage": "preset_name"
+    }
+    
+    with pytest.raises(PickMyTradeValidationError) as excinfo:
+        c.send_option_spread(payload, validate=True)
+    assert "Option spread validation failed" in str(excinfo.value)
+
